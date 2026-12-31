@@ -1,0 +1,51 @@
+# Raspberry Pi S2-LP test fixture (pi-s2lp)
+#
+# Two stacked STEVAL-FKI868V1 S2-LP shields on a Pi to Arduino header adaptor.
+#
+# Out of the box the shield routes the S2-LP SCLK to Arduino D3 (R11 fitted) rather
+# than D13 (R6 not fitted), which the adaptor connects to BCM5 instead of the Pi
+# SPI0 clock. Both shields here have R11 moved to R6 so the radios are
+# reachable via /dev/spidev0.0.
+#
+# The shields are stacked so share every signal. To address them separately
+# the second has its CSN link moved from R13 (A1) to R9 (D10). Note that:
+# - SDN is shared, initialising (resetting) either radio resets both.
+# - the S2-LP GPIO0-3 outputs of both radios are tied together.
+# - neither CSN has a pull-up, both chip selects must be driven (or pulled)
+#   high before talking to either radio. The tests load both radios first,
+#   when using `s2lp-util` set pull-ups with `pinctrl set 7,18 ip pu`.
+#
+# The Pi must have `dtparam=spi=on` and `dtoverlay=spi0-0cs` set, the latter so
+# the kernel does not drive the SPI0 CE0/CE1 pins (BCM8/BCM7), which the adaptor
+# connects to shield pins D2/D10. D10 is the shield's alternative CSN
+# connection (R9).
+#
+# Pins are sysfs GPIO numbers, which are the BCM number plus the gpiochip
+# base (512 on current Raspberry Pi OS kernels, see /sys/class/gpio/gpiochip*).
+#
+# Shield signal   Arduino               Pi
+# SCLK            D13 (R6) / D3 (R11)   BCM11 / BCM5
+# SDI (MOSI)      D11                   BCM10
+# SDO (MISO)      D12                   BCM9
+# CSN             A1 (R13) / D10 (R9)   BCM18 / BCM7
+# SDN             D7                    BCM16
+# GPIO0           A0                    BCM17
+# GPIO1           A2                    BCM27
+# GPIO2           A3                    BCM23
+# GPIO3           A5                    BCM24
+
+[radio1]
+spi_dev = "/dev/spidev0.0"
+baud = 1000000
+mode = 0
+chip_select = 530 # BCM18
+reset = 528       # BCM16 (SDN)
+ready = 529       # BCM17 (GPIO0)
+
+[radio2]
+spi_dev = "/dev/spidev0.0"
+baud = 1000000
+mode = 0
+chip_select = 519 # BCM7
+reset = 528       # BCM16 (SDN, shared)
+ready = 529       # BCM17 (GPIO0, shared)

@@ -1,116 +1,133 @@
+//! Basic HAL functions for communicating with the radio device
+
 use core::fmt::Debug;
 
-use embedded_hal::{delay::blocking::*, digital::blocking::*, spi::blocking::*};
-use log::{trace};
+use embedded_hal::{
+    delay::DelayNs,
+    digital::OutputPin,
+    spi::{ErrorType, Operation, SpiDevice},
+};
 
-use crate::{Error};
+use crate::Error;
+use crate::log::{Hex, trace};
 
-/// Io object generic over IO components
-pub struct Io<Spi, Cs, Rst, Delay> {
+/// Time to hold the device in shutdown during a reset
+pub const SHUTDOWN_HOLD_MS: u32 = 10;
+
+/// Time to wait for the device to start (POR and XO startup) after leaving shutdown
+pub const STARTUP_DELAY_MS: u32 = 10;
+
+/// Hal trait abstracts the underlying device interface
+pub trait Hal {
+    type CommsError: Debug + 'static;
+    type PinError: Debug + 'static;
+
+    /// Reset the device by cycling it through shutdown
+    fn reset(&mut self) -> Result<(), Error<Self::CommsError, Self::PinError>>;
+
+    /// Delay for the specified time
+    fn delay_ms(&mut self, ms: u32);
+
+    /// Delay for the specified time
+    fn delay_us(&mut self, us: u32);
+
+    /// Delay for the specified time
+    fn delay_ns(&mut self, ns: u32);
+
+    /// Write a header followed by data in a single transaction
+    fn spi_write(
+        &mut self,
+        header: &[u8],
+        data: &[u8],
+    ) -> Result<(), Error<Self::CommsError, Self::PinError>>;
+
+    /// Write a header then read data in a single transaction
+    fn spi_read(
+        &mut self,
+        header: &[u8],
+        data: &mut [u8],
+    ) -> Result<(), Error<Self::CommsError, Self::PinError>>;
+}
+
+/// Base interface for the radio device over SPI
+///
+/// Chip select is managed by the [`SpiDevice`], `sdn` is the active-high shutdown pin.
+pub struct Base<Spi: SpiDevice<u8>, Sdn: OutputPin, Delay: DelayNs> {
     pub spi: Spi,
-    pub cs: Cs,
-    pub rst: Rst,
+    pub sdn: Sdn,
     pub delay: Delay,
 }
 
-/// Base trait provides methods for underlying device interaction
-pub trait Base<SpiErr: Debug, PinErr: Debug, DelayErr: Debug> {
-    /// SPI write command
-    fn spi_write(&mut self, cmd: &[u8], data: &[u8])
-        -> Result<(), Error<SpiErr, PinErr, DelayErr>>;
-
-    /// SPI read command
-    fn spi_read(
-        &mut self,
-        cmd: &[u8],
-        data: &mut [u8],
-    ) -> Result<(), Error<SpiErr, PinErr, DelayErr>>;
-
-    /// Reset the device
-    fn reset(&mut self) -> Result<(), Error<SpiErr, PinErr, DelayErr>>;
-
-    fn delay_ms(&mut self, ms: u32) -> Result<(), Error<SpiErr, PinErr, DelayErr>>;
-
-    fn delay_us(&mut self, us: u32) -> Result<(), Error<SpiErr, PinErr, DelayErr>>;
-}
-
-
-/// Base trait implementation for Io objects
-impl<Spi, SpiErr, Cs, Rst, PinErr, Delay, DelayErr> Base<SpiErr, PinErr, DelayErr>
-    for Io<Spi, Cs, Rst, Delay>
+impl<Spi, Sdn, Delay> Hal for Base<Spi, Sdn, Delay>
 where
-    Spi: Transactional<u8, Error = SpiErr>,
-    Cs: OutputPin<Error = PinErr>,
-    Rst: OutputPin<Error = PinErr>,
-    //SlpTr: OutputPin<Error = PinErr>,
-    //Irq: InputPin<Error = PinErr>,
-    Delay: DelayMs<u32, Error = DelayErr> + DelayUs<u32, Error = DelayErr>,
-    SpiErr: Debug,
-    PinErr: Debug,
-    DelayErr: Debug,
+    Spi: SpiDevice<u8>,
+    <Spi as ErrorType>::Error: Debug + 'static,
+    Sdn: OutputPin,
+    <Sdn as embedded_hal::digital::ErrorType>::Error: Debug + 'static,
+    Delay: DelayNs,
 {
+    type CommsError = <Spi as ErrorType>::Error;
+    type PinError = <Sdn as embedded_hal::digital::ErrorType>::Error;
+
+    /// Reset the radio
+    ///
+    /// The S2-LP has no reset pin, a reset is a pass through the SHUTDOWN state.
+    fn reset(&mut self) -> Result<(), Error<Self::CommsError, Self::PinError>> {
+        // Assert shutdown (active high)
+        self.sdn.set_high().map_err(Error::Pin)?;
+        self.delay.delay_ms(SHUTDOWN_HOLD_MS);
+
+        // Release shutdown and wait for the device to start
+        self.sdn.set_low().map_err(Error::Pin)?;
+        self.delay.delay_ms(STARTUP_DELAY_MS);
+
+        Ok(())
+    }
+
+    fn delay_ms(&mut self, ms: u32) {
+        self.delay.delay_ms(ms);
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        self.delay.delay_us(us);
+    }
+
+    fn delay_ns(&mut self, ns: u32) {
+        self.delay.delay_ns(ns);
+    }
+
     fn spi_write(
         &mut self,
-        cmd: &[u8],
+        header: &[u8],
         data: &[u8],
-    ) -> Result<(), Error<SpiErr, PinErr, DelayErr>> {
-        let mut t = [Operation::Write(&cmd), Operation::Write(data)];
+    ) -> Result<(), Error<Self::CommsError, Self::PinError>> {
+        trace!("SPI write: {:?} data: {:?}", Hex(header), Hex(data));
 
-        trace!("SPI write: {:02x?}", t);
+        // Command strobes carry no data
+        if data.is_empty() {
+            return self
+                .spi
+                .transaction(&mut [Operation::Write(header)])
+                .map_err(Error::Comms);
+        }
 
-        self.cs.set_low().map_err(Error::Pin)?;
-
-        let r = self.spi.exec(&mut t).map_err(Error::Spi);
-
-        self.cs.set_high().map_err(Error::Pin)?;
-
-        r
+        self.spi
+            .transaction(&mut [Operation::Write(header), Operation::Write(data)])
+            .map_err(Error::Comms)
     }
 
     fn spi_read(
         &mut self,
-        cmd: &[u8],
+        header: &[u8],
         data: &mut [u8],
-    ) -> Result<(), Error<SpiErr, PinErr, DelayErr>> {
-        let mut t = [Operation::Write(&cmd), Operation::Transfer(data)];
+    ) -> Result<(), Error<Self::CommsError, Self::PinError>> {
+        let r = self
+            .spi
+            .transaction(&mut [Operation::Write(header), Operation::Read(data)])
+            .map_err(Error::Comms);
 
-        self.cs.set_low().map_err(Error::Pin)?;
-
-        let r = self.spi.exec(&mut t).map_err(Error::Spi);
-
-        trace!("SPI read: {:02x?}", t);
-
-        self.cs.set_high().map_err(Error::Pin)?;
+        trace!("SPI read: {:?} data: {:?}", Hex(header), Hex(data));
 
         r
-    }
-
-    fn reset(&mut self) -> Result<(), Error<SpiErr, PinErr, DelayErr>> {
-        // Deassert CS pin (active high)
-        self.cs.set_high().map_err(Error::Pin)?;
-
-        // Assert reset pin (active low)
-        self.rst.set_low().map_err(Error::Pin)?;
-
-        // Wait a moment for reset
-        // TODO: how long should this be?
-        let r = self.delay.delay_ms(10).map_err(Error::Delay);
-
-        // Deassert reset (active low)
-        self.rst.set_high().map_err(Error::Pin)?;
-
-        // Wait a moment for init
-        // TODO: how long should this be?
-        self.delay.delay_ms(10).map_err(Error::Delay)?;
-
-        r
-    }
-
-    fn delay_ms(&mut self, ms: u32) -> Result<(), Error<SpiErr, PinErr, DelayErr>> {
-        self.delay.delay_ms(ms).map_err(Error::Delay)
-    }
-
-    fn delay_us(&mut self, us: u32) -> Result<(), Error<SpiErr, PinErr, DelayErr>> {
-        self.delay.delay_us(us).map_err(Error::Delay)
     }
 }
